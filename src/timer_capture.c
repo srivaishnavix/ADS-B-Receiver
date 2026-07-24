@@ -1,118 +1,151 @@
 /* timer_capture.c
  *
- * purpose : Sets up GPIO PA8, configures Timer 1 for Input Capture, enables
- * hardware interrupts.
+ * TIM1 input capture on PA8 / TIM1_CH1.
  *
- * Functions:
- * - tim1_init :
- * - TIM1_CC_IRQHandler
+ * Provides two modes:
+ *   - Diagnostic (ISR-based, 1 us ticks) for Stage 1 bring-up.
+ *   - Production (DMA-based, 18 MHz = 55.6 ns ticks) for ADS-B decoding.
+ *
+ * DMA mapping (RM0390, Table 28):
+ *   TIM1_CH1 => DMA2, Stream 1, Channel 6
  */
 
-// Include the Header file for the Function Definition
 #include "timer_capture.h"
-#include "adsb_decoder.h"
+#include "rcc_clock.h"
+#include "dma_capture.h"
 
-// ==============================================================================
-// Registers Definition
-// ==============================================================================
-//
-// Reset Clock and Control Registers
-// Base Definition
-#define RCC_BASE 0x40023800
-// Advanced High-performance Bus 1 Enable Register : for the AHB1 bus Peripheral
-// Clock Enable Register
-#define RCC_AHB1ENR (*(volatile unsigned int *)(RCC_BASE + 0x30))
-// Advanced Peripheral Bus 2 Enable Register : RCC_APB2ENR stands for Reset and
-// Clock Control register APB2 bus Peripheral Clock Enable Register.
-#define RCC_APB2ENR (*(volatile unsigned int *)(RCC_BASE + 0x44))
+/* ---------- Peripheral register definitions ---------- */
 
-// GPIO Register Base
-#define GPIOA_BASE 0x40020000
-// The GPIO Mode Register
-// Input (00), an Output (01), an Alternate Function (10), or an Analog pin (11)
-#define GPIOA_MODER (*(volatile unsigned int *)(GPIOA_BASE + 0x00))
-// Alternate Function Register High : to decide which internal engine the pin
-// should connect to
-#define GPIOA_AFRH (*(volatile unsigned int *)(GPIOA_BASE + 0x24))
+#define RCC_BASE      0x40023800U
+#define RCC_AHB1ENR   (*(volatile uint32_t *)(RCC_BASE + 0x30U))
+#define RCC_APB2ENR   (*(volatile uint32_t *)(RCC_BASE + 0x44U))
 
-// timer 1 Base
-#define TIM1_BASE 0x40010000
-//  Control Register 1 : The power control for the Timer 1
-#define TIM1_CR1 (*(volatile unsigned int *)(TIM1_BASE + 0x00))
-// DMA/Interrupt Enable Register : Register which configures the Timer to send a
-// interrupt to the processor
-#define TIM1_DIER (*(volatile unsigned int *)(TIM1_BASE + 0x0C))
-// State Register : raises the flag when it detects a pulse
-#define TIM1_SR (*(volatile unsigned int *)(TIM1_BASE + 0x10))
-// Capture/Compare Mode Register 1 : Mode register to set to generate signals or
-// listen to signals
-#define TIM1_CCMR1 (*(volatile unsigned int *)(TIM1_BASE + 0x18))
-// Capture/Compare Enable Register: Either to listen falling/rising/both
-// voltage.
-#define TIM1_CCER (*(volatile unsigned int *)(TIM1_BASE + 0x20))
-// Prescaler : The speed math divider. It slows down the 180 MHz master clock to
-// whatever speed the timer needs.
-#define TIM1_PSC (*(volatile unsigned int *)(TIM1_BASE + 0x28))
-// Auto-Reload Register : The ceiling. When the timer counts up to this number,
-// it rolls back over to 0.
-#define TIM1_ARR (*(volatile unsigned int *)(TIM1_BASE + 0x2C))
-// Capture/Compare Register 1 : The camera memory. When a pulse hits the pin,
-// the timer instantly copies its current count into this register
-#define TIM1_CCR1 (*(volatile unsigned int *)(TIM1_BASE + 0x34))
+#define GPIOA_BASE    0x40020000U
+#define GPIOA_MODER   (*(volatile uint32_t *)(GPIOA_BASE + 0x00U))
+#define GPIOA_AFRH    (*(volatile uint32_t *)(GPIOA_BASE + 0x24U))
 
-#define NVIC_BASE 0xE000E100
-// NVIC_ISER0 (Nested Vectored Interrupt Controller - Interrupt Set-Enable
-// Register 0): The main alarm panel for the CPU cortex. Even if the Timer sends
-// an alarm, the CPU will ignore it unless this master panel allows it through.
-#define NVIC_ISER0 (*(volatile unsigned int *)(NVIC_BASE + 0x00))
+#define TIM1_BASE     0x40010000U
+#define TIM1_CR1      (*(volatile uint32_t *)(TIM1_BASE + 0x00U))
+#define TIM1_DIER     (*(volatile uint32_t *)(TIM1_BASE + 0x0CU))
+#define TIM1_SR       (*(volatile uint32_t *)(TIM1_BASE + 0x10U))
+#define TIM1_CCMR1    (*(volatile uint32_t *)(TIM1_BASE + 0x18U))
+#define TIM1_CCER     (*(volatile uint32_t *)(TIM1_BASE + 0x20U))
+#define TIM1_PSC      (*(volatile uint32_t *)(TIM1_BASE + 0x28U))
+#define TIM1_ARR      (*(volatile uint32_t *)(TIM1_BASE + 0x2CU))
+#define TIM1_CCR1     (*(volatile uint32_t *)(TIM1_BASE + 0x34U))
 
-volatile unsigned int last_captured_time = 0;
+#define NVIC_ISER0    (*(volatile uint32_t *)(0xE000E100U))
 
-void tim1_init(void) {
+/* ---------- Diagnostic mode globals ---------- */
 
-  // Turn power on to GPIO A
-  RCC_AHB1ENR |= (1 << 0);
-  // Turn power on for Timer 1
-  RCC_APB2ENR |= (1 << 0);
-  // Emptying + setting the pin to alternate function
-  GPIOA_MODER &= ~(3 << 16);
-  GPIOA_MODER |= (2 << 16);
+volatile uint32_t tim1_diag_edge_count = 0;
+volatile uint32_t tim1_diag_last_gap   = 0;
+volatile uint32_t tim1_diag_min_gap    = 0xFFFF;
+volatile uint32_t tim1_diag_max_gap    = 0;
 
-  // Emptying + routing to timer1
-  GPIOA_AFRH &= ~(0xF << 0);
-  GPIOA_AFRH |= (1 << 0);
+static uint16_t diag_prev_capture = 0;
+static uint32_t diag_have_prev    = 0;
 
-  // Divider for the clock
-  TIM1_PSC = 17;
-  // timer ceiling to 65,535
-  TIM1_ARR = 0xFFFF;
+/* ---------- Common GPIO setup ---------- */
 
-  TIM1_CCMR1 = 0;         // Clean slate
-  TIM1_CCMR1 |= (1 << 0); // Set to Input mode
+static void pa8_af1_init(void) {
+    RCC_AHB1ENR |= (1U << 0);   /* GPIOA clock */
+    RCC_APB2ENR |= (1U << 0);   /* TIM1 clock */
 
-  TIM1_CCER = 0;                               // Clean slate
-  TIM1_CCER |= (1 << 1) | (1 << 3) | (1 << 0); // Both edges + Enable
-
-  // trigger interupt when pulse detected
-  TIM1_DIER |= (1 << 1);
-
-  // interupt wired to alram slot 27
-  NVIC_ISER0 |= (1 << 27);
-  // Timer Start
-  TIM1_CR1 |= (1 << 0);
+    /* PA8 -> Alternate Function mode */
+    GPIOA_MODER &= ~(3U << 16);
+    GPIOA_MODER |=  (2U << 16);
+    /* PA8 AF1 = TIM1_CH1 */
+    GPIOA_AFRH  &= ~(0xFU << 0);
+    GPIOA_AFRH  |=  (1U << 0);
 }
 
-void TIM1_CC_IRQHandler() {
-  // Checking for incoming pulse
-  if ((TIM1_SR & (1 << 1)) != 0) {
-    // Snapshot the timer value at the moment the edge arrived
-    last_captured_time = TIM1_CCR1;
+/* ====================================================================
+ * DIAGNOSTIC MODE — ISR-based, 1 us resolution at 16 MHz HSI
+ * ==================================================================== */
 
-    // Forward this timestamp to the ADS-B decoder state machine
-    // (preamble detection → bit decoding → CRC check → UART output)
-    adsb_process_timestamp(last_captured_time);
+void tim1_init_diag(void) {
+    pa8_af1_init();
 
-    // Clear the CC1 interrupt flag so the next edge can trigger again
-    TIM1_SR &= ~(1 << 1);
-  }
+    /* 16 MHz / (15+1) = 1 MHz => 1 us per tick */
+    TIM1_PSC  = 15;
+    TIM1_ARR  = 0xFFFF;
+
+    /* CC1 mapped to TI1 (direct), no filter */
+    TIM1_CCMR1 = (1U << 0);
+
+    /* Capture both edges for diagnostic (rising + falling) */
+    TIM1_CCER = (1U << 0)       /* CC1E  = capture enable */
+              | (1U << 1)       /* CC1P  = falling edge */
+              | (1U << 3);      /* CC1NP = + rising => both */
+
+    TIM1_DIER |= (1U << 1);     /* CC1IE = capture interrupt enable */
+    NVIC_ISER0 |= (1U << 27);   /* TIM1_CC_IRQn = 27 */
+    TIM1_CR1  |= (1U << 0);     /* CEN = start timer */
+}
+
+/* Diagnostic ISR: just updates counters, no decoding, no UART. */
+void TIM1_CC_IRQHandler(void) {
+    if ((TIM1_SR & (1U << 1)) != 0) {
+        uint16_t captured = (uint16_t)TIM1_CCR1;
+        TIM1_SR = ~(1U << 1);   /* Clear CC1IF (rc_w0) */
+
+        if (diag_have_prev) {
+            uint16_t gap = captured - diag_prev_capture;  /* modular 16-bit */
+            tim1_diag_last_gap = gap;
+            if (gap < tim1_diag_min_gap) tim1_diag_min_gap = gap;
+            if (gap > tim1_diag_max_gap) tim1_diag_max_gap = gap;
+        }
+
+        diag_prev_capture = captured;
+        diag_have_prev = 1;
+        tim1_diag_edge_count++;
+    }
+}
+
+/* ====================================================================
+ * PRODUCTION MODE — DMA-based, 18 MHz resolution
+ * ==================================================================== */
+
+volatile uint16_t capture_buf[CAPTURE_BUF_SIZE];
+volatile uint32_t capture_read_pos = 0;
+
+void tim1_init_capture(void) {
+    pa8_af1_init();
+
+    /* 180 MHz TIM1 clock / (9+1) = 18 MHz => 55.6 ns per tick */
+    TIM1_PSC = TIM1_PSC_PROD;
+    TIM1_ARR = 0xFFFF;
+
+    /* CC1 mapped to TI1 (direct), no filter, no prescaler */
+    TIM1_CCMR1 = (1U << 0);
+
+#if CAPTURE_RISING_EDGE
+    /* Rising edge only: CC1P=0, CC1NP=0 */
+    TIM1_CCER = (1U << 0);      /* CC1E only */
+#else
+    /* Falling edge only: CC1P=1, CC1NP=0 */
+    TIM1_CCER = (1U << 0) | (1U << 1);
+#endif
+
+    /* Enable DMA request on CC1 capture event (CC1DE, bit 9) */
+    TIM1_DIER |= (1U << 9);
+
+    /* Configure DMA2 Stream 1 Channel 6 for TIM1_CH1 capture */
+    dma2_stream1_init((volatile uint16_t *)&TIM1_CCR1,
+                      (uint16_t *)capture_buf,
+                      CAPTURE_BUF_SIZE);
+
+    /* Start timer */
+    TIM1_CR1 |= (1U << 0);
+}
+
+uint32_t capture_write_pos(void) {
+    return dma2_stream1_write_pos();
+}
+
+uint32_t capture_available(void) {
+    uint32_t wp = capture_write_pos();
+    uint32_t rp = capture_read_pos;
+    return (wp - rp) & (CAPTURE_BUF_SIZE - 1);
 }

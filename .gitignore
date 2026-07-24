@@ -1,2 +1,15 @@
-# Ignore the Build Dir 
+# Build output
 build/
+*.o
+*.d
+*.elf
+*.bin
+*.map
+
+# IDE metadata (STM32CubeIDE)
+.metadata/
+
+# Editor files
+*.swp
+*~
+.vscode/

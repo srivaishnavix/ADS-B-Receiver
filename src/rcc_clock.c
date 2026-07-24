@@ -1,124 +1,105 @@
 /* rcc_clock.c
  *
- * Purpose :
- * - Handles the PLL Multiplication to reach the External clock's maximum clock
- * of 180 Mhz from 8 Mhz.
- * - Safety Switching of the clocks.
+ * Clock configuration for STM32F446RE.
  *
- * Functions:
- * -
+ * Provides two modes:
+ *   clock_setup_hsi() — 16 MHz from internal HSI.  For Stage 1 diagnostics.
+ *   clock_setup_pll() — 180 MHz from HSI-fed PLL.  For production ADS-B decode.
+ *
+ * The STM32F446 requires PWR overdrive mode for 180 MHz operation.
  */
 
-// Include the Header File
 #include "rcc_clock.h"
 
-/* ==============================================================================
- * RCC_BASE: Reset and Clock Control Base Address
- * Full Form: Reset and Clock Control
- * Purpose  : The starting memory address (0x40023800) for the entire RCC
- * hardware block on the Advanced High-performance Bus 1 (AHB1). All other RCC
- * registers are calculated as offsets from this base.
- * ==============================================================================
- */
-#define RCC_BASE 0x40023800
+/* ---------- Register definitions ---------- */
 
-/* ==============================================================================
- * RCC_CR: Clock Control Register (Offset 0x00)
- * Full Form: Reset and Clock Control - Clock Control Register
- * Purpose  : The main power switches and status flags for the raw clock
- * sources. Used to turn ON/OFF the internal 16MHz clock (HSI), the external
- * 8MHz crystal (HSE), and the main PLL engine. Also contains the
- * "Ready" flags to check if these hardware clocks have stabilized.
- * ==============================================================================
- */
-#define RCC_CR (*(volatile unsigned int *)(RCC_BASE + 0x00))
+#define RCC_BASE     0x40023800U
+#define RCC_CR       (*(volatile uint32_t *)(RCC_BASE + 0x00U))
+#define RCC_PLLCFGR  (*(volatile uint32_t *)(RCC_BASE + 0x04U))
+#define RCC_CFGR     (*(volatile uint32_t *)(RCC_BASE + 0x08U))
+#define RCC_APB1ENR  (*(volatile uint32_t *)(RCC_BASE + 0x40U))
 
-/* ==============================================================================
- * RCC_PLLCFGR: PLL Configuration Register (Offset 0x04)
- * Full Form: Reset and Clock Control - Phase-Locked Loop Configuration Register
- * Purpose  : The math panel for the hardware multiplier. This register holds
- * the M, N, P, and Q divider/multiplier values used to transform the base clock
- * (e.g., 8MHz) up to maximum speed (e.g., 180MHz). Must be configured BEFORE
- * turning the PLL engine on in the RCC_CR.
- * ==============================================================================
- */
-#define RCC_PLLCFGR (*(volatile unsigned int *)(RCC_BASE + 0x04))
+#define PWR_BASE     0x40007000U
+#define PWR_CR       (*(volatile uint32_t *)(PWR_BASE + 0x00U))
+#define PWR_CSR      (*(volatile uint32_t *)(PWR_BASE + 0x04U))
 
-/* ==============================================================================
- * RCC_CFGR: Clock Configuration Register (Offset 0x08)
- * Full Form: Reset and Clock Control - Clock Configuration Register
- * Purpose  : The master railway switch. Once the clocks are powered on and
- * stable, this register routes them. It selects which clock source actually
- * drives the CPU core (System Clock Switch) and sets the prescalers
- * (dividers) for the internal AHB, APB1, and APB2 peripheral buses.
- * ==============================================================================
- */
-#define RCC_CFGR (*(volatile unsigned int *)(RCC_BASE + 0x08))
+#define FLASH_BASE   0x40023C00U
+#define FLASH_ACR    (*(volatile uint32_t *)(FLASH_BASE + 0x00U))
 
-/* ==============================================================================
- * FLASH_BASE: Flash Interface Base Address
- * Full Form: Flash Memory Interface
- * Purpose  : The starting memory address (0x40023C00) for the hardware
- * controller that manages reading, writing, and erasing the permanent flash
- * memory.
- * ==============================================================================
- */
-#define FLASH_BASE 0x40023C00
+/* ---------- HSI-only mode (16 MHz, diagnostic) ---------- */
 
-/* ==============================================================================
- * FLASH_ACR: Flash Access Control Register (Offset 0x00)
- * Full Form: Flash - Access Control Register
- * Purpose  : Controls how the CPU interacts with the flash memory. Its primary
- * job in clock configuration is setting "Wait States" (Latency). If
- * the CPU runs at 180MHz, the flash needs artificial delays (Wait States)
- * added so the CPU doesn't read data before the flash is ready to send it.
- * ==============================================================================
- */
-#define FLASH_ACR (*(volatile unsigned int *)(FLASH_BASE + 0x00))
+void clock_setup_hsi(void) {
+    /* Ensure HSI is on and ready (normally already running after reset). */
+    RCC_CR |= (1U << 0);                  /* HSION */
+    while ((RCC_CR & (1U << 1)) == 0) {}  /* Wait HSIRDY */
 
-void clock_setup(void) {
+    /* Select HSI as SYSCLK; clear AHB, APB1, APB2 prescalers (all /1). */
+    RCC_CFGR &= ~((3U << 0) | (0xFU << 4) | (7U << 10) | (7U << 13));
+    while ((RCC_CFGR & (3U << 2)) != 0) {} /* Wait SWS = HSI */
+}
 
-  // Bit 16 turns on Crystal
-  RCC_CR |= (1 << 16);
-  while ((RCC_CR & (1 << 17)) == 0) {
-    // Wait for Stability
-  }
+/* ---------- PLL mode (180 MHz from HSI, production) ---------- */
 
-  // Bits 3:0 (LATENCY) control the wait states. We set it to 5.
-  FLASH_ACR = (5 << 0);
+void clock_setup_pll(void) {
+    /* --- Step 1: Ensure HSI is running --- */
+    RCC_CR |= (1U << 0);                  /* HSION */
+    while ((RCC_CR & (1U << 1)) == 0) {}  /* Wait HSIRDY */
 
-  // Wiped the Registry Clean
-  RCC_PLLCFGR = 0;
+    /* --- Step 2: Enable PWR clock and set voltage regulator scale 1 --- */
+    RCC_APB1ENR |= (1U << 28);            /* PWREN */
+    PWR_CR |= (3U << 14);                 /* VOS = Scale 1 (11) */
 
-  // PLL Multiplication Operation
-  // Bit 22: Set PLL Source to HSE (1)
-  // Bits 27:24 (PLLQ): Divide by 8 → 360/8 = 45 MHz (must be ≥2, 0 is INVALID)
-  // Bits 5:0 (PLLM): Divide by 8
-  // Bits 14:6 (PLLN): Multiply by 360
-  // Bits 17:16 (PLLP): 00 means divide by 2
-  // VCO = 8MHz / 8 * 360 = 360 MHz → SYSCLK = 360 / 2 = 180 MHz
-  RCC_PLLCFGR = (8 << 24) | (1 << 22) | (0 << 16) | (360 << 6) | (8 << 0);
+    /* --- Step 3: Configure FLASH latency for 180 MHz at 3.3V --- */
+    FLASH_ACR = (5U << 0)                 /* LATENCY = 5 wait states */
+              | (1U << 8)                 /* PRFTEN  = prefetch enable */
+              | (1U << 9)                 /* ICEN    = instruction cache */
+              | (1U << 10);               /* DCEN    = data cache */
 
-  // Turning on the PLL
-  RCC_CR |= (1 << 24);
+    /* --- Step 4: Configure bus prescalers ---
+     *  AHB  = /1  => HCLK = 180 MHz
+     *  APB2 = /2  => 90 MHz periph; timer multiplier x2 => TIM1 clk = 180 MHz
+     *  APB1 = /4  => 45 MHz periph; USART2 clk = 45 MHz
+     */
+    uint32_t cfgr = RCC_CFGR;
+    cfgr &= ~((0xFU << 4) | (7U << 10) | (7U << 13));
+    cfgr |= (0U << 4)                    /* HPRE  = /1  (0xxx) */
+          |  (5U << 10)                   /* PPRE1 = /4  (101)  */
+          |  (4U << 13);                  /* PPRE2 = /2  (100)  */
+    RCC_CFGR = cfgr;
 
-  // Bit 25 == 1  Indicates stable upsampled frequency
-  while ((RCC_CR & (1 << 25)) == 0) {
-    // Wait untill Stablized
-  }
+    /* --- Step 5: Configure PLL ---
+     *  Source  = HSI (bit 22 = 0)
+     *  PLLM   = 8
+     *  PLLN   = 180
+     *  PLLP   = 2  (bits 17:16 = 00)
+     *  PLLQ   = 4  (not critical, but must be >=2)
+     *
+     *  VCO_in  = 16 MHz / 8 = 2 MHz   (must be 1-2 MHz)
+     *  VCO_out = 2 MHz * 180 = 360 MHz (must be 100-432 MHz)
+     *  SYSCLK  = 360 / 2 = 180 MHz
+     */
+    RCC_CR &= ~(1U << 24);               /* PLL OFF while reconfiguring */
+    while ((RCC_CR & (1U << 25)) != 0) {} /* Wait PLL unlocked */
 
-  // APB1 prescaler = /4 → 180MHz / 4 = 45 MHz (max rated = 45 MHz)
-  // Bits [12:10] = 101
-  RCC_CFGR |= (5 << 10);
+    RCC_PLLCFGR = (8U   << 0)            /* PLLM = 8  */
+                | (180U << 6)             /* PLLN = 180 */
+                | (0U   << 16)            /* PLLP = /2  (00) */
+                | (0U   << 22)            /* PLLSRC = HSI */
+                | (4U   << 24);           /* PLLQ = 4  */
 
-  // APB2 prescaler = /2 → 180MHz / 2 = 90 MHz (max rated = 90 MHz)
-  // Bits [15:13] = 100
-  RCC_CFGR |= (4 << 13);
+    RCC_CR |= (1U << 24);                /* PLL ON */
+    while ((RCC_CR & (1U << 25)) == 0) {} /* Wait PLLRDY */
 
-  //  Binary 10 (Decimal 2) selects the PLL as system clock source.
-  RCC_CFGR |= (2 << 0);
+    /* --- Step 6: Enable PWR overdrive for 180 MHz --- */
+    PWR_CR |= (1U << 16);                /* ODEN */
+    while ((PWR_CSR & (1U << 16)) == 0) {} /* Wait ODRDY */
+    PWR_CR |= (1U << 17);                /* ODSWEN */
+    while ((PWR_CSR & (1U << 17)) == 0) {} /* Wait ODSWRDY */
 
-  while ((RCC_CFGR & (3 << 2)) != (2 << 2)) {
-    // wait until it shifted
-  }
+    /* --- Step 7: Switch SYSCLK to PLL --- */
+    cfgr = RCC_CFGR;
+    cfgr &= ~(3U << 0);
+    cfgr |= (2U << 0);                   /* SW = PLL */
+    RCC_CFGR = cfgr;
+    while (((RCC_CFGR >> 2) & 3U) != 2U) {} /* Wait SWS = PLL */
 }

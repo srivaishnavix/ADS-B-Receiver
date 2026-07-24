@@ -26,7 +26,7 @@
     
   .syntax unified
   .cpu cortex-m4
-  .fpu softvfp
+  .fpu fpv4-sp-d16
   .thumb
 
 .global  g_pfnVectors
@@ -92,9 +92,9 @@ LoopFillZerobss:
   bcc FillZerobss
 
 /* Call the clock system initialization function.*/
-  bl  SystemInit   
-/* Call static constructors */
-    bl __libc_init_array
+  bl  SystemInit
+/* NOTE: __libc_init_array removed — this is freestanding firmware,
+   no C++ constructors or libc startup needed. */
 /* Call the application's entry point.*/
   bl  main
   bx  lr    

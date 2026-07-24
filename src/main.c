@@ -1,63 +1,114 @@
 /* main.c
  *
- * purpose: Entry point. Initializes UART communication and Timer 1 input
- * capture, then idles while hardware interrupts handle data processing.
+ * Production ADS-B receiver firmware for STM32F446RE.
+ *
+ * Signal path:
+ *   1090 MHz antenna -> AD8313 log detector -> TLV3501 comparator -> PA8
+ *   PA8 = TIM1_CH1 input capture (rising edges, DMA to circular buffer)
+ *   Foreground: scan timestamps -> decode PPM -> CRC-24 check -> UART2 output
+ *
+ * UART2 (PA2, 115200 8N1) is routed to the ST-LINK Virtual COM Port on
+ * Nucleo-64 boards via solder bridges SB13/SB14 (factory default closed).
+ *
+ * Build:  mingw32-make
+ * Flash:  STM32CubeProgrammer or OpenOCD with build/adsb_receiver.bin
  */
 
 #include "rcc_clock.h"
 #include "timer_capture.h"
-#include "uart_debug.h"
+#include "dma_capture.h"
 #include "adsb_decoder.h"
+#include "uart_debug.h"
+#include <stdint.h>
 
-// Read PA8 pin state directly (IDR always reflects actual electrical level)
-#define GPIOA_IDR (*(volatile unsigned int *)(0x40020000 + 0x10))
-// Read the live timer counter to verify TIM1 is actually ticking
-#define TIM1_CNT (*(volatile unsigned int *)(0x40010000 + 0x24))
-
+/* Stubs required by startup — this is freestanding firmware. */
 void SystemInit(void) {}
-void _init(void) {}
+
 int main(void) {
-  // 1. Switch from default 16MHz HSI to 180MHz PLL (must happen before any
-  //    peripheral init, since baud rates and timer prescalers depend on it)
-  clock_setup();
+    /* --- Clock: 180 MHz from HSI via PLL --- */
+    clock_setup_pll();
 
-  // Brief delay for clock tree to stabilize after PLL switch
-  for (volatile unsigned int i = 0; i < 100000; i++);
+    /* --- UART2 at 115200 baud (APB1 = 45 MHz) --- */
+    uart2_init_pll();
+    uart2_send_string("\r\n====================================\r\n");
+    uart2_send_string(" STM32 ADS-B Receiver (production)\r\n");
+    uart2_send_string("====================================\r\n");
+    uart2_send_string("180 MHz PLL, TIM1 @ 18 MHz, DMA capture.\r\n");
+    uart2_send_string("Capturing rising edges on PA8.\r\n\r\n");
 
-  // 2. Initialize UART2 for USB serial communication (115200 Baud)
-  uart2_init();
-  // 3. Print startup message to verify serial connection
-  uart2_send_string("\r\n====================================\r\n");
-  uart2_send_string("  STM32 ADS-B Receiver Active\r\n");
-  uart2_send_string("====================================\r\n");
-  uart2_send_string("Listening on 1090 MHz...\r\n");
-  // 4. Initialize Timer 1 and enable input capture interrupts on Pin PA8
-  tim1_init();
+    /* --- TIM1 DMA input capture on PA8 --- */
+    tim1_init_capture();
+    adsb_decoder_reset();
 
-  // 5. Main loop — print pipeline status every ~3 seconds so we can see
-  //    exactly where the decode pipeline stalls (or succeeds).
-  //    Edges=0 → no signal reaching PA8 (check antenna/comparator wiring)
-  //    Preambles=0 → edges arrive but no ADS-B preamble pattern matched
-  //    CRC Fail>0, Pass=0 → frames decoded but data is corrupted
-  //    CRC Pass>0 → working! valid ADS-B frames printed above
-  while (1) {
-    // Crude delay: ~3 seconds at 180 MHz (each iteration ≈ ~6 cycles)
-    for (volatile unsigned int d = 0; d < 90000000; d++);
+    /* Status report interval: approximate 1-second at 180 MHz.
+     * Simple busy-wait counter (no SysTick needed). */
+    uint32_t status_interval = 0;
 
-    uart2_send_string("[STATUS] Edges:");
-    uart2_send_uint(edge_count);
-    uart2_send_string(" Preambles:");
-    uart2_send_uint(preamble_count);
-    uart2_send_string(" CRC Fail:");
-    uart2_send_uint(crc_fail_count);
-    uart2_send_string(" CRC Pass:");
-    uart2_send_uint(crc_pass_count);
-    uart2_send_string(" | PA8:");
-    uart2_send_string((GPIOA_IDR & (1 << 8)) ? "HIGH" : "LOW");
-    uart2_send_string(" TIM1:");
-    uart2_send_uint(TIM1_CNT);
-    uart2_send_string("\r\n");
-  }
+    while (1) {
+        /* --- Process captured timestamps --- */
+        uint32_t avail = capture_available();
 
-  return 0;
+        if (avail > 0) {
+            /* Build a linear array of timestamps to process.
+             * Handle circular buffer wraparound by processing in
+             * up to two segments. */
+            uint32_t rp = capture_read_pos;
+            uint32_t wp = capture_write_pos();
+
+            if (wp > rp) {
+                /* Single contiguous segment */
+                uint32_t consumed = 0;
+                adsb_decode_buffer(&capture_buf[rp], wp - rp, &consumed);
+                capture_read_pos = (rp + consumed) & (CAPTURE_BUF_SIZE - 1);
+            } else if (wp < rp) {
+                /* Two segments: rp..end, then 0..wp */
+                uint32_t seg1_len = CAPTURE_BUF_SIZE - rp;
+                uint32_t consumed1 = 0;
+                adsb_decode_buffer(&capture_buf[rp], seg1_len, &consumed1);
+                capture_read_pos = (rp + consumed1) & (CAPTURE_BUF_SIZE - 1);
+
+                /* Process second segment if first was fully consumed */
+                if (consumed1 == seg1_len && wp > 0) {
+                    uint32_t consumed2 = 0;
+                    adsb_decode_buffer(&capture_buf[0], wp, &consumed2);
+                    capture_read_pos = consumed2 & (CAPTURE_BUF_SIZE - 1);
+                }
+            }
+        }
+
+        /* --- Dequeue and print CRC-valid frames --- */
+        adsb_frame_t frame;
+        while (adsb_dequeue_frame(&frame) == 0) {
+            if (adsb_crc24_check(frame.payload)) {
+                adsb_stat_crc_pass++;
+                uart2_send_string("[ADS-B] ");
+                for (int i = 0; i < ADSB_FRAME_BYTES; i++) {
+                    uart2_send_hex_byte(frame.payload[i]);
+                }
+                uart2_send_string("\r\n");
+            } else {
+                adsb_stat_crc_fail++;
+            }
+        }
+
+        /* --- Periodic status report (~1 second) --- */
+        status_interval++;
+        if (status_interval >= 3000000) {
+            status_interval = 0;
+
+            uart2_send_string("[STAT] Edges:");
+            uart2_send_uint(adsb_stat_edges);
+            uart2_send_string(" Preambles:");
+            uart2_send_uint(adsb_stat_preambles);
+            uart2_send_string(" TimReject:");
+            uart2_send_uint(adsb_stat_timing_rejects);
+            uart2_send_string(" CRC_OK:");
+            uart2_send_uint(adsb_stat_crc_pass);
+            uart2_send_string(" CRC_Fail:");
+            uart2_send_uint(adsb_stat_crc_fail);
+            uart2_send_string(" DMA_Err:");
+            uart2_send_uint(dma_overrun_count);
+            uart2_send_string("\r\n");
+        }
+    }
 }
